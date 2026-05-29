@@ -1,0 +1,179 @@
+defaults:
+  - task: adroit_hammer_jepa
+
+name: train_dp3_jepa
+
+task_name: ${task.name}
+shape_meta: ${task.shape_meta}
+exp_name: "debug"
+
+horizon: 16
+n_obs_steps: 2
+n_action_steps: 8
+n_latency_steps: 0
+dataset_obs_steps: ${n_obs_steps}
+keypoint_visible_rate: 1.0
+obs_as_global_cond: True
+
+policy:
+  _target_: diffusion_policy_3d.policy.dp3.DP3
+  use_point_crop: true
+  condition_type: film
+  use_down_condition: true
+  use_mid_condition: true
+  use_up_condition: true
+
+  diffusion_step_embed_dim: 128
+  down_dims:
+  - 512
+  - 1024
+  - 2048
+  crop_shape:
+  - 80
+  - 80
+
+  # The point cloud branch outputs encoder_output_dim.
+  # The state MLP adds another 64 on top (set in state_mlp_size below).
+  # Total obs feature dim seen by the diffusion backbone = 256 + 64 = 320.
+  # We increase this from the PointNet default of 64 because JEPA features
+  # are richer and the projection head can carry more signal.
+  encoder_output_dim: 256
+
+  horizon: ${horizon}
+  kernel_size: 5
+  n_action_steps: ${n_action_steps}
+  n_groups: 8
+  n_obs_steps: ${n_obs_steps}
+
+  noise_scheduler:
+    _target_: diffusers.schedulers.scheduling_ddim.DDIMScheduler
+    num_train_timesteps: 100
+    beta_start: 0.0001
+    beta_end: 0.02
+    beta_schedule: squaredcos_cap_v2
+    clip_sample: True
+    set_alpha_to_one: True
+    steps_offset: 0
+    prediction_type: sample
+
+  num_inference_steps: 10
+  obs_as_global_cond: true
+  shape_meta: ${shape_meta}
+
+  # Switch the extractor
+  use_pc_color: false
+  pointnet_type: "pointjepa"
+
+  # These keys are unpacked as **kwargs into PointJEPAExtractor.__init__
+  pointcloud_encoder_cfg:
+    # Path to the pretrained Point-JEPA Lightning checkpoint.
+    # Override this at the CLI:
+    #   python train.py --config-name dp3_jepa policy.pointcloud_encoder_cfg.ckpt_path=/path/to/checkpoint.ckpt
+    ckpt_path: ???
+
+    out_channels: ${policy.encoder_output_dim}
+
+    freeze_encoder: true   # set to false to finetune the backbone
+
+    # Tokenizer — reduce num_groups from 64→32 so each group still gets
+    # ~16 points from our 512-point Adroit clouds (vs 32 points at pretraining).
+    # group_size stays at 32 to keep the PointNet sub-encoder happy.
+    num_groups: 32
+    group_size: 32
+    group_radius: null    # use kNN grouping, same as pretraining
+
+    # Encoder architecture — must exactly match the checkpoint.
+    # These values correspond to the ShapeNet pretrained model.
+    encoder_dim: 384
+    encoder_depth: 12
+    encoder_heads: 6
+    encoder_dropout: 0.0
+    encoder_attention_dropout: 0.05
+    encoder_drop_path_rate: 0.0   # always 0 at inference/policy training
+    encoder_add_pos_at_every_layer: true
+
+    # Pooling over the G patch tokens → single vector
+    # "mean" is simplest and works well; "meanmax" gives richer features
+    # at the cost of doubling the dim before projection
+    pool: "mean"
+
+
+ema:
+  _target_: diffusion_policy_3d.model.diffusion.ema_model.EMAModel
+  update_after_step: 0
+  inv_gamma: 1.0
+  power: 0.75
+  min_value: 0.0
+  max_value: 0.9999
+
+dataloader:
+  batch_size: 128
+  num_workers: 8
+  shuffle: True
+  pin_memory: True
+  persistent_workers: False
+
+val_dataloader:
+  batch_size: 128
+  num_workers: 8
+  shuffle: False
+  pin_memory: True
+  persistent_workers: False
+
+optimizer:
+  _target_: torch.optim.AdamW
+  lr: 1.0e-4
+  betas: [0.95, 0.999]
+  eps: 1.0e-8
+  weight_decay: 1.0e-6
+
+training:
+  device: "cuda:0"
+  seed: 42
+  debug: False
+  resume: True
+  lr_scheduler: cosine
+  lr_warmup_steps: 500
+  num_epochs: 3000
+  gradient_accumulate_every: 1
+  use_ema: True
+  rollout_every: 200
+  checkpoint_every: 200
+  val_every: 1
+  sample_every: 5
+  max_train_steps: null
+  max_val_steps: null
+  tqdm_interval_sec: 1.0
+
+logging:
+  group: ${exp_name}
+  id: null
+  mode: online
+  name: ${training.seed}
+  project: dp3
+  resume: true
+  tags:
+  - dp3_jepa
+
+checkpoint:
+  save_ckpt: False
+  topk:
+    monitor_key: test_mean_score
+    mode: max
+    k: 1
+    format_str: 'epoch={epoch:04d}-test_mean_score={test_mean_score:.3f}.ckpt'
+  save_last_ckpt: True
+  save_last_snapshot: False
+
+multi_run:
+  run_dir: data/outputs/${now:%Y.%m.%D}/${now:%H.%M.%S}_${name}_${task_name}
+  wandb_name_base: ${now:%Y.%m.%d-%H.%M.%S}_${name}_${task_name}
+
+hydra:
+  job:
+    override_dirname: ${name}
+  run:
+    dir: data/outputs/${now:%Y.%m.%d}/${now:%H.%M.%S}_${name}_${task_name}
+  sweep:
+    dir: data/outputs/${now:%Y.%m.%d}/${now:%H.%M.%S}_${name}_${task_name}
+    subdir: ${hydra.job.num}
